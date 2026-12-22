@@ -3,3 +3,4 @@ server/tracker.db-*
 *.db
 node_modules/
 .DS_Store
+server.log
