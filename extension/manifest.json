@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "LinkedIn Referral Tracker",
+  "version": "1.0.0",
+  "description": "Tags the people you connect with on LinkedIn to the job you're applying for. Data goes to your local server only.",
+  "permissions": ["storage", "activeTab", "alarms"],
+  "host_permissions": ["http://localhost:4545/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Referral tracker" },
+  "content_scripts": [
+    { "matches": ["https://www.linkedin.com/*"], "js": ["content.js"], "run_at": "document_idle" }
+  ]
+}

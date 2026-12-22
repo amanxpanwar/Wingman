@@ -1,0 +1,166 @@
+// Runs on linkedin.com. Reads only pages you open and clicks you make; never crawls.
+// When LinkedIn changes its markup, this block is what needs fixing.
+const SEL = {
+  connectLabel: /^Invite (.+?) to connect$/i,          // aria-label on Connect buttons/links (search, profile, "More" menu)
+  connectText: /^\s*Connect\s*$/i,                     // fallback: visible button text
+  profileLink: 'a[href*="/in/"]',
+  profileName: 'main h1',                              // name on a profile page
+  headlineSkip: /^(•|·|\d+(st|nd|rd|th)\b|1st|2nd|3rd|Connect|Message|Follow|Pending|View|Mutual|Status is|Premium|He\/Him|She\/Her|They\/Them|Contact info|\d+ (followers|connections))/i,
+  connectionsPage: /^\/mynetwork\/invite-connect\/connections\/?/,
+  profilePage: /^\/in\/([^/]+)\/?$/,
+  photo: 'img[src*="profile-displayphoto"]',          // LinkedIn profile photos (media.licdn.com/.../profile-displayphoto-...)
+};
+
+const api = (method, path, body, queue) =>
+  new Promise(res => chrome.runtime.sendMessage({ type: 'api', method, path, body, queue }, r => res(r || { ok: false, error: chrome.runtime.lastError?.message })));
+const getActive = async () => (await chrome.storage.local.get('activeApp')).activeApp || null;
+const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+// Profile tab titles are "(3) Name | LinkedIn"; more stable than the page's heading markup.
+const pageName = () => clean(document.querySelector(SEL.profileName)?.innerText) || clean(document.title.replace(/^\(\d+\)\s*/, '').split('|')[0]) || null;
+// The photo whose alt text names the person, else the first profile photo in that area.
+function photoIn(root, name) {
+  const imgs = [...(root || document).querySelectorAll(SEL.photo)];
+  const n = (name || '').toLowerCase();
+  return (n && imgs.find(i => (i.alt || '').toLowerCase().includes(n)) || imgs[0])?.src || null;
+}
+const lines = el => (el?.innerText || '').split('\n').map(clean).filter(Boolean);
+
+// ---- toast ---------------------------------------------------------------
+function toast(text, isError) {
+  const t = document.createElement('div');
+  t.setAttribute('role', 'status');
+  t.textContent = text;
+  Object.assign(t.style, { position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)', zIndex: 2147483647,
+    background: isError ? '#b42318' : '#1d2129', color: '#fff', padding: '8px 14px', borderRadius: '8px', font: '13px system-ui', boxShadow: '0 4px 14px rgba(0,0,0,.25)' });
+  document.body.append(t);
+  setTimeout(() => t.remove(), 3000);
+}
+
+// ---- 1. Connect clicks -> "requested" ------------------------------------
+function headlineFrom(card, name) {
+  const ls = lines(card);
+  const i = ls.findIndex(l => l.toLowerCase().startsWith(name.toLowerCase()));
+  return ls.slice(i + 1).find(l => !SEL.headlineSkip.test(l) && l.toLowerCase() !== name.toLowerCase()) || null;
+}
+
+function personFromConnect(btn) {
+  const label = btn.getAttribute('aria-label') || '';
+  let name = clean(label.match(SEL.connectLabel)?.[1]);
+  const onProfile = location.pathname.match(SEL.profilePage);
+  const h1 = document.querySelector(SEL.profileName);
+
+  // Profile page top card (or its "More" menu): the person is the page itself.
+  const here = onProfile && pageName();
+  if (here && (!name || here === name) && !btn.closest('aside')) {
+    name = here;
+    return { profile_url: location.origin + `/in/${onProfile[1]}/`, name, photo_url: photoIn(document.querySelector('main'), name),
+      headline: h1 ? headlineFrom(h1.closest('section') || h1.parentElement?.parentElement, name) : null };
+  }
+
+  // Newer search UI: <a href="/preload/search-custom-invite/?vanityName=slug">
+  const vanity = btn.closest('a')?.href && new URL(btn.closest('a').href).searchParams.get('vanityName');
+
+  // Walk up to the nearest container that holds a profile link (the result card).
+  let card = btn, link = null;
+  for (let i = 0; i < 12 && card && card !== document.body; i++, card = card.parentElement) {
+    const links = [...card.querySelectorAll(SEL.profileLink)].filter(a => !a.contains(btn));
+    if (!links.length) continue;
+    link = (name && links.find(a => clean(a.innerText).toLowerCase().includes(name.toLowerCase()))) || links[0];
+    break;
+  }
+  const profile_url = vanity ? `https://www.linkedin.com/in/${vanity}/` : link?.href;
+  if (!profile_url) return null;
+  if (!name && link) name = clean(link.innerText.split('\n')[0]).replace(/View .*$/i, '').trim();
+  return { profile_url, name: name || null, photo_url: card ? photoIn(card, name) : null, headline: name ? headlineFrom(card, name) : null };
+}
+
+document.addEventListener('click', async e => {
+  const btn = e.target.closest('button, a, [role="button"], [role="menuitem"]');
+  if (!btn) return;
+  const label = btn.getAttribute('aria-label') || '';
+  if (!SEL.connectLabel.test(label) && !SEL.connectText.test(btn.innerText || '')) return;
+  if (btn.closest('[role="dialog"]')) return; // the "Send / Add a note" modal, not a new person
+  const person = personFromConnect(btn);
+  if (!person) return toast('Referral tracker: could not read this profile — use the panel on their profile page', true);
+  const active = await getActive();
+  const r = await api('POST', '/api/people', { ...person, status: 'requested', application_id: active?.id }, true);
+  if (r.ok) toast(`Tracked ${person.name || 'person'} → ${active?.company || 'no company (set one in the extension popup)'}`);
+  else toast(r.queued ? r.error : `Referral tracker: ${r.error}`, !r.queued);
+}, true);
+
+// ---- 2. Profile page panel -> "saved" ------------------------------------
+let panel;
+function profileDetails(slug) {
+  const h1 = document.querySelector(SEL.profileName);
+  const name = pageName();
+  return {
+    profile_url: `https://www.linkedin.com/in/${slug}/`, name,
+    photo_url: photoIn(document.querySelector('main'), name),
+    headline: h1 && name ? headlineFrom(h1.closest('section') || h1.parentElement?.parentElement, name) : null,
+  };
+}
+
+async function showPanel(slug) {
+  panel?.remove();
+  api('POST', '/api/people/refresh', profileDetails(slug)); // keeps photo/name current for people already tracked
+  const active = await getActive();
+  const appsRes = await api('GET', '/api/applications');
+  const apps = appsRes.ok ? appsRes.data : [];
+  panel = document.createElement('div');
+  const root = panel.attachShadow({ mode: 'open' }); // isolate from LinkedIn CSS
+  root.innerHTML = `
+    <style>
+      .box { position: fixed; right: 16px; bottom: 16px; z-index: 2147483646; width: 250px; background: #fff; color: #1d2129;
+        border: 1px solid #d1d5db; border-radius: 10px; padding: 10px; font: 13px system-ui; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+      .row { display: flex; gap: 6px; margin-top: 6px; }
+      input { flex: 1; min-width: 0; font: inherit; padding: 5px 7px; border: 1px solid #d1d5db; border-radius: 6px; }
+      button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid #0a66c2; background: #0a66c2; color: #fff; cursor: pointer; }
+      .x { background: none; border: none; color: #6b7280; padding: 0 4px; float: right; }
+      .muted { color: #6b7280; font-size: 12px; }
+    </style>
+    <div class="box">
+      <button class="x" aria-label="Close">✕</button>
+      <strong>Referral tracker</strong>
+      <div class="muted">Save this person to:</div>
+      <div class="row">
+        <input list="rt-apps" aria-label="Company" placeholder="Company">
+        <button class="save">Save</button>
+      </div>
+      <datalist id="rt-apps"></datalist>
+    </div>`;
+  const input = root.querySelector('input');
+  input.value = active?.company || '';
+  for (const c of new Set(apps.map(a => a.company))) root.querySelector('datalist').append(new Option(c));
+  root.querySelector('.x').onclick = () => panel.remove();
+  root.querySelector('.save').onclick = async () => {
+    const company = input.value.trim();
+    const app = apps.find(a => a.company.toLowerCase() === company.toLowerCase());
+    const person = profileDetails(slug), name = person.name;
+    const r = await api('POST', '/api/people', { ...person, company: company || null, application_id: app?.id || null, status: 'saved' }, true);
+    if (r.ok) { toast(`Saved ${name || slug} → ${company || 'no company'}`); panel.remove(); }
+    else toast(r.queued ? r.error : `Referral tracker: ${r.error}`, !r.queued);
+  };
+  document.body.append(panel);
+}
+
+// ---- 3. Connections page -> mark tracked people "connected" -------------
+const seen = new Set();
+async function syncConnections() {
+  const fresh = [...document.querySelectorAll(SEL.profileLink)].map(a => a.href.split('?')[0]).filter(u => !seen.has(u));
+  if (!fresh.length) return;
+  fresh.forEach(u => seen.add(u));
+  const r = await api('POST', '/api/people/connected', { profile_urls: fresh });
+  if (r.ok && r.data.updated) toast(`Referral tracker: ${r.data.updated} tracked people are now connected`);
+}
+
+// LinkedIn is a single-page app: poll the URL instead of relying on page loads.
+let lastPath = '';
+setInterval(() => {
+  const p = location.pathname;
+  if (SEL.connectionsPage.test(p)) syncConnections(); // keeps picking up rows as you scroll
+  if (p === lastPath) return;
+  lastPath = p;
+  const prof = p.match(SEL.profilePage);
+  if (prof && prof[1] !== 'me') setTimeout(() => showPanel(decodeURIComponent(prof[1])), 1200); // let the top card render
+  else panel?.remove();
+}, 1500);
