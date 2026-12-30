@@ -37,6 +37,28 @@ if (!db.prepare('PRAGMA table_info(applications)').all().some(c => c.name === 'd
 if (!db.prepare('PRAGMA table_info(people)').all().some(c => c.name === 'photo_url')) {
   db.exec('ALTER TABLE people ADD COLUMN photo_url TEXT');
 }
+// How many follow-up message steps have been sent to this person.
+if (!db.prepare('PRAGMA table_info(people)').all().some(c => c.name === 'message_step')) {
+  db.exec('ALTER TABLE people ADD COLUMN message_step INTEGER NOT NULL DEFAULT 0');
+}
+db.exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+
+const DEFAULT_TEMPLATES = [
+  "Hi {first_name}, it's great to connect with you.",
+  `I came across the {role} opening at {company} and saw you're working there.
+
+I have 2 years of experience in backend development, primarily working with Node.js, TypeScript, PostgreSQL, MongoDB, and Redis. I've worked on microservices, event-driven architectures, payment integrations, real-time systems, and performance optimization.
+
+The role particularly interests me because of its focus on building scalable systems, ownership, and handling real-world engineering challenges.
+
+I wanted to ask if you could refer me for this position or share some guidance on the hiring process. I'd be happy to share my resume.
+
+Thanks!`,
+];
+function getTemplates() {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'templates'").get();
+  return row ? JSON.parse(row.value) : DEFAULT_TEMPLATES;
+}
 
 const RANK = { saved: 0, requested: 1, connected: 2 };
 // Only LinkedIn's image CDN, so the dashboard never loads images from arbitrary hosts.
@@ -95,6 +117,7 @@ function patchRow(table, id, body, fields) {
     if (f === 'job_url' && body.job_url && !/^https?:\/\//i.test(body.job_url)) throw httpError(400, 'job_url must be http(s)');
     if (f === 'company' && table === 'applications' && !str(body.company)) throw httpError(400, 'company is required');
     sets.push(`${f} = ?`);
+    if (f === 'message_step') { vals.push(Math.max(0, Math.min(20, parseInt(body[f], 10) || 0))); continue; }
     vals.push(f === 'application_id' ? (body[f] ? Number(body[f]) : null) : str(body[f], f === 'description' ? 20000 : 2000));
   }
   if (!sets.length) throw httpError(400, 'nothing to update');
@@ -113,7 +136,7 @@ const routes = {
   'DELETE /api/applications/:id': id => ({ deleted: db.prepare('DELETE FROM applications WHERE id = ?').run(Number(id)).changes }),
   'GET /api/people': () => db.prepare('SELECT * FROM people ORDER BY updated_at DESC, id DESC').all(),
   'POST /api/people': (_, b) => upsertPerson(b),
-  'PATCH /api/people/:id': (id, b) => patchRow('people', id, b, ['name', 'headline', 'company', 'application_id', 'status']),
+  'PATCH /api/people/:id': (id, b) => patchRow('people', id, b, ['name', 'headline', 'company', 'application_id', 'status', 'message_step']),
   'DELETE /api/people/:id': id => ({ deleted: db.prepare('DELETE FROM people WHERE id = ?').run(Number(id)).changes }),
   // Only marks people already tracked; never inserts your whole connection list.
   // Visiting a tracked profile refreshes its details; untracked people are ignored, activity date untouched.
@@ -123,6 +146,13 @@ const routes = {
     const r = db.prepare('UPDATE people SET name = COALESCE(?, name), headline = COALESCE(?, headline), photo_url = COALESCE(?, photo_url) WHERE profile_url = ?')
       .run(str(b.name, 200), str(b.headline, 500), photo(b.photo_url), url);
     return { updated: r.changes };
+  },
+  'GET /api/templates': () => getTemplates(),
+  'POST /api/templates': (_, b) => {
+    const list = Array.isArray(b.templates) ? b.templates.map(t => String(t ?? '').slice(0, 5000)).filter(t => t.trim()) : null;
+    if (!list || !list.length || list.length > 20) throw httpError(400, 'templates must be 1-20 non-empty messages');
+    db.prepare("INSERT INTO settings (key, value) VALUES ('templates', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(list));
+    return list;
   },
   'POST /api/people/connected': (_, b) => {
     const urls = (Array.isArray(b.profile_urls) ? b.profile_urls : []).map(normalizeProfileUrl).filter(Boolean);

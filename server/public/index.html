@@ -77,6 +77,22 @@
   .icon.del:hover, .icon.del:focus-visible { background:#fbe3df; }
   .icon svg { display:block; }
   .row-actions .icon { opacity:.8; }
+  .person:hover .right, .person:focus-within .right { visibility:hidden; }
+  .msg-btn { flex:none; border:1px solid var(--line); background:var(--card); border-radius:999px; padding:2px 9px; font-size:11.5px; font-weight:600; color:var(--muted); cursor:pointer; white-space:nowrap; }
+  .msg-btn:hover { border-color:var(--accent); color:var(--accent-dark); }
+  .msg-btn.done { background:var(--con-bg); color:var(--con); border-color:transparent; }
+  .msg-btn.started { background:var(--accent-soft); color:var(--accent-dark); border-color:transparent; }
+  .steps { display:grid; gap:10px; }
+  .step { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .step.sent { opacity:.6; }
+  .step.next { border-color:var(--accent); }
+  .step-head { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .step-text { white-space:pre-wrap; font-size:13px; max-height:200px; overflow:auto; }
+  .step-btns { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .step-btns .btn { padding:4px 11px; font-size:12.5px; border-radius:8px; }
+  .warn { font-size:12px; color:var(--req); background:var(--req-bg); border-radius:8px; padding:6px 10px; margin-bottom:10px; }
+  .tpl { display:grid; gap:4px; }
+  .tpl-head { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:500; }
   .move { margin:2px 10px 10px 58px; padding:12px; background:var(--bg); border-radius:12px; }
   .move-label { font-size:12px; color:var(--muted); margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
@@ -112,6 +128,7 @@
     </div>
     <div class="actions">
       <button class="btn primary" id="addApp">+ Job application</button>
+      <button class="btn" id="tplBtn">Messages</button>
       <button class="btn" id="importBtn">Import sheet</button>
       <a class="btn" href="/api/export.csv">Export CSV</a>
     </div>
@@ -141,10 +158,22 @@
     <input type="hidden" name="id">
     <label>Company <input name="company" required></label>
     <label>Job link <span class="hint">Job page or LinkedIn post</span><input name="job_url" type="url"></label>
-    <label>Title <input name="title"></label>
+    <label>Title <span class="hint">The part before " at Company" becomes {role} in messages</span><input name="title"></label>
     <label>Description <span class="hint">Paste the post or job description</span><textarea name="description" rows="7"></textarea></label>
     <div class="row-end">
       <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="ok">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tplDialog">
+  <form method="dialog" id="tplForm">
+    <h3>Message steps</h3>
+    <p class="hint" style="margin:0">Sent one after another to each person. Placeholders: {first_name} {name} {company} {role}</p>
+    <div id="tplList" style="display:grid; gap:12px"></div>
+    <div class="row-end" style="justify-content:space-between">
+      <button type="button" class="btn" id="tplAdd">+ Add step</button>
+      <span style="display:flex; gap:8px"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="ok">Save</button></span>
     </div>
   </form>
 </dialog>
@@ -162,7 +191,7 @@
 </dialog>
 
 <script>
-let apps = [], people = [], status = '', moving = null;
+let apps = [], people = [], templates = [], status = '', moving = null, messaging = null;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 const safeUrl = u => /^https?:\/\//i.test(u || '') ? esc(u) : '#';
@@ -181,6 +210,15 @@ function ago(s) {
   return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d < 30 ? `${d}d ago` : ts(s).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 }
 
+// Placeholder values for one person. {role} is the job title without its " at Company" tail.
+function vars(p) {
+  const app = apps.find(a => a.id === p.application_id) || apps.find(a => key(a.company) === key(p.company));
+  const name = nameOf(p).replace(/\b([A-Z])([A-Z]+)\b/g, (_, a, b) => a + b.toLowerCase()); // MAYANK HARJANI -> Mayank Harjani
+  const role = (app?.title || '').replace(/^job application for\s+/i, '').split(/\s+(?:at|@|\|)\s+/i)[0].trim();
+  return { first_name: name.split(/\s+/)[0], name, company: p.company || app?.company || 'your company', role: role || 'engineering' };
+}
+const fill = (tpl, v) => tpl.replace(/\{(first_name|name|company|role)\}/g, (_, k) => v[k]);
+
 async function api(method, path, body) {
   const r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
   const data = await r.json();
@@ -189,7 +227,7 @@ async function api(method, path, body) {
 }
 
 async function load() {
-  [apps, people] = await Promise.all([api('GET', '/api/applications'), api('GET', '/api/people')]);
+  [apps, people, templates] = await Promise.all([api('GET', '/api/applications'), api('GET', '/api/people'), api('GET', '/api/templates')]);
   render();
 }
 
@@ -255,6 +293,7 @@ function render() {
               <a href="${safeUrl(p.profile_url)}" target="_blank" rel="noopener">${esc(nm)}</a>
               <div class="sub">${esc(p.headline || '')}</div>
             </div>
+            <button class="msg-btn ${p.message_step >= templates.length ? 'done' : p.message_step ? 'started' : ''}" data-msg="${p.id}" aria-expanded="${messaging === p.id}" title="Messages">✉ ${Math.min(p.message_step, templates.length)}/${templates.length}</button>
             <div class="right"><span class="pill ${esc(p.status)}">${esc(p.status)}</span><span class="when">${ago(p.updated_at)}</span></div>
             <div class="row-actions">
               <button class="icon" data-move="${p.id}" aria-label="Change company for ${esc(nm)}" title="Change company">⇄</button>
@@ -271,6 +310,7 @@ function render() {
               <button class="btn primary">Add</button>
             </form>
           </div>` : ''}
+          ${messaging === p.id ? messagePanel(p, nm) : ''}
         </li>`;
       }).join('')}</ul>` : '<p class="nobody">No one here yet — find people at this company on LinkedIn.</p>'}
     </section>`;
@@ -286,7 +326,39 @@ $('#grid').addEventListener('click', async e => {
   if (t.dataset.move) { moving = Number(t.dataset.move); render(); }
   if ('cancelMove' in t.dataset) { moving = null; render(); }
   if (t.dataset.to) moveTo(moving, t.dataset.to);
+  if (t.dataset.msg) { messaging = messaging === Number(t.dataset.msg) ? null : Number(t.dataset.msg); moving = null; render(); }
+  if ('closeMsg' in t.dataset) { messaging = null; render(); }
+  if (t.dataset.copy !== undefined) {
+    const p = people.find(x => x.id === messaging);
+    await navigator.clipboard.writeText(fill(templates[t.dataset.copy], vars(p)));
+    if ('open' in t.dataset) window.open(p.profile_url, '_blank', 'noopener');
+    t.textContent = 'Copied ✓'; setTimeout(() => render(), 1200);
+  }
+  if (t.dataset.setStep !== undefined) {
+    await api('PATCH', `/api/people/${messaging}`, { message_step: Number(t.dataset.setStep) });
+    load();
+  }
 });
+function messagePanel(p, nm) {
+  const v = vars(p), done = p.message_step;
+  return `<div class="move" role="group" aria-label="Messages for ${esc(nm)}">
+    <div class="move-label">Messages · ${Math.min(done, templates.length)} of ${templates.length} sent <button type="button" class="icon" data-close-msg aria-label="Close" style="opacity:.8">✕</button></div>
+    ${p.status !== 'connected' ? `<div class="warn">Not marked connected yet. LinkedIn only lets you message people who accepted. Open My Network → Connections to refresh.</div>` : ''}
+    <div class="steps">${templates.map((tpl, i) => {
+      const state = i < done ? 'sent' : i === done ? 'next' : 'later';
+      return `<div class="step ${state}">
+        <div class="step-head"><b>Step ${i + 1}</b><span>${state === 'sent' ? 'Sent ✓' : state === 'next' ? 'Send next' : 'After step ' + i}</span></div>
+        <div class="step-text">${esc(fill(tpl, v))}</div>
+        <div class="step-btns">
+          <button type="button" class="btn${state === 'next' ? ' primary' : ''}" data-copy="${i}" data-open>Copy &amp; open profile</button>
+          <button type="button" class="btn" data-copy="${i}">Copy</button>
+          ${state === 'next' ? `<button type="button" class="btn" data-set-step="${i + 1}">Mark sent</button>` : ''}
+          ${state === 'sent' && i === done - 1 ? `<button type="button" class="btn" data-set-step="${i}">Undo</button>` : ''}
+        </div>
+      </div>`;
+    }).join('')}</div>
+  </div>`;
+}
 $('#grid').addEventListener('submit', async e => {
   const id = e.target.dataset.moveForm; if (!id) return;
   e.preventDefault();
@@ -299,7 +371,28 @@ async function moveTo(id, company) {
   moving = null;
   load();
 }
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && moving !== null) { moving = null; render(); } });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && (moving !== null || messaging !== null) && !document.querySelector('dialog[open]')) { moving = messaging = null; render(); }
+});
+
+// Template editor
+function tplRow(text, i) {
+  return `<div class="tpl"><div class="tpl-head">Step ${i + 1}<button type="button" class="icon del" data-rm-tpl="${i}" aria-label="Remove step ${i + 1}">${BIN}</button></div>
+    <textarea name="tpl" rows="${i ? 8 : 2}" aria-label="Step ${i + 1} message">${esc(text)}</textarea></div>`;
+}
+const tplValues = () => [...$('#tplForm').querySelectorAll('textarea[name=tpl]')].map(t => t.value);
+const drawTpl = list => { $('#tplList').innerHTML = list.map(tplRow).join(''); };
+$('#tplBtn').onclick = () => { drawTpl(templates); $('#tplDialog').showModal(); };
+$('#tplAdd').onclick = () => drawTpl([...tplValues(), '']);
+$('#tplList').onclick = e => {
+  const b = e.target.closest('[data-rm-tpl]'); if (!b) return;
+  const list = tplValues(); list.splice(Number(b.dataset.rmTpl), 1); drawTpl(list.length ? list : ['']);
+};
+$('#tplDialog').addEventListener('close', async () => {
+  if ($('#tplDialog').returnValue !== 'ok') return;
+  await api('POST', '/api/templates', { templates: tplValues() });
+  load();
+});
 
 function openApp(a = {}) {
   const f = $('#appForm');
