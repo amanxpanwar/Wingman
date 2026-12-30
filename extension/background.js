@@ -37,36 +37,48 @@ async function flush() {
 
 // ---- Connection sync: the dashboard asks, we open the Connections page in a background tab,
 // content.js reads it and reports back, we close the tab. State lives in storage because the
-// service worker can be stopped while the page loads.
+// service worker can be stopped while the page loads. The tab id is kept in session storage: tab ids
+// are reused after a browser restart, and a stale id would close one of your own tabs.
 const CONNECTIONS_URL = 'https://www.linkedin.com/mynetwork/invite-connect/connections/';
 const MIN_GAP = 10 * 60e3; // automatic checks at most every 10 minutes
 
 async function startSync(force) {
-  const { lastSyncAt = 0, syncTabId = null } = await chrome.storage.local.get(['lastSyncAt', 'syncTabId']);
+  const { lastSyncAt = 0 } = await chrome.storage.local.get('lastSyncAt');
+  const { syncTabId = null } = await chrome.storage.session.get('syncTabId');
   if (syncTabId && Date.now() - lastSyncAt < 2 * 60e3) return { running: true };
   if (!force && Date.now() - lastSyncAt < MIN_GAP) return { skipped: true };
   const tab = await chrome.tabs.create({ url: CONNECTIONS_URL, active: false });
-  await chrome.storage.local.set({ syncTabId: tab.id, lastSyncAt: Date.now() });
+  await chrome.storage.session.set({ syncTabId: tab.id });
+  await chrome.storage.local.set({ lastSyncAt: Date.now() });
   chrome.alarms.create('syncTimeout', { delayInMinutes: 1 });
   return { started: true };
 }
 
 async function finishSync(result) {
-  const { syncTabId } = await chrome.storage.local.get('syncTabId');
-  await chrome.storage.local.set({ syncTabId: null, syncResult: { ...result, at: Date.now() } });
+  const { syncTabId } = await chrome.storage.session.get('syncTabId');
+  await chrome.storage.session.set({ syncTabId: null });
+  await chrome.storage.local.set({ syncResult: { ...result, at: Date.now() } });
   chrome.alarms.clear('syncTimeout');
-  if (syncTabId) chrome.tabs.remove(syncTabId).catch(() => {});
+  if (!syncTabId) return;
+  const tab = await chrome.tabs.get(syncTabId).catch(() => null);
+  if (tab && !tab.active) chrome.tabs.remove(syncTabId).catch(() => {}); // never close a tab you're looking at
 }
 
 chrome.tabs.onRemoved.addListener(async id => {
-  const { syncTabId } = await chrome.storage.local.get('syncTabId');
+  const { syncTabId } = await chrome.storage.session.get('syncTabId');
   if (id === syncTabId) finishSync({ error: 'sync tab was closed' });
+});
+
+// You switched to the sync tab: it's yours now, so it stays open. The check still reports its result.
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  const { syncTabId } = await chrome.storage.session.get('syncTabId');
+  if (tabId === syncTabId) { await chrome.storage.session.set({ syncTabId: null }); chrome.alarms.clear('syncTimeout'); }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.type === 'sync') { startSync(msg.force).then(reply, e => reply({ error: e.message })); return true; }
   if (msg.type === 'amISyncTab') {
-    chrome.storage.local.get('syncTabId').then(({ syncTabId }) => reply(!!sender.tab && sender.tab.id === syncTabId));
+    chrome.storage.session.get('syncTabId').then(({ syncTabId }) => reply(!!sender.tab && sender.tab.id === syncTabId));
     return true;
   }
   if (msg.type === 'syncDone') { finishSync(msg.result); return; }
