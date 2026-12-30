@@ -153,6 +153,22 @@ async function syncConnections() {
   if (r.ok && r.data.updated) toast(`Referral tracker: ${r.data.updated} tracked people are now connected`);
 }
 
+// ---- 4. Background sync tab opened by the dashboard ----------------------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const connectionUrls = () => [...new Set([...document.querySelectorAll(`main ${SEL.profileLink}`)].map(a => a.href.split('?')[0]))];
+if (SEL.connectionsPage.test(location.pathname)) {
+  chrome.runtime.sendMessage({ type: 'amISyncTab' }, async isSync => {
+    if (!isSync) return;
+    // The list is sorted "Recently added", so the first screenful holds the new acceptances.
+    for (let i = 0; i < 25 && connectionUrls().length < 3; i++) await sleep(1000);
+    await sleep(2500); // let the rest of the first batch render
+    const urls = connectionUrls();
+    if (!urls.length) return chrome.runtime.sendMessage({ type: 'syncDone', result: { error: 'no connections found — are you logged in to LinkedIn?' } });
+    const r = await api('POST', '/api/people/connected', { profile_urls: urls });
+    chrome.runtime.sendMessage({ type: 'syncDone', result: r.ok ? { checked: urls.length, updated: r.data.updated } : { error: r.error } });
+  });
+}
+
 // LinkedIn is a single-page app: poll the URL instead of relying on page loads.
 let lastPath = '';
 setInterval(() => {
