@@ -368,7 +368,12 @@ $('#grid').addEventListener('click', async e => {
     await navigator.clipboard.writeText(fill(templates[t.dataset.copy], vars(p)));
     if ('open' in t.dataset) {
       // With the extension, it opens the profile and clicks LinkedIn's Message button; without it, just the profile.
-      if (extReady) window.postMessage({ source: 'wingman-page', type: 'open-message', url: p.profile_url }, location.origin);
+      // Saved chat link (captured from LinkedIn's own Message button): open the chat straight away.
+      // shortcut: drops interop=msgOverlay so it opens the full Messaging page; untested against LinkedIn, revisit if it lands on the feed.
+      if (/^https:\/\/www\.linkedin\.com\/messaging\//.test(p.message_url || '')) {
+        const u = new URL(p.message_url); u.searchParams.delete('interop');
+        window.open(u.href, '_blank', 'noopener');
+      } else if (extReady) window.postMessage({ source: 'wingman-page', type: 'open-message', url: p.profile_url }, location.origin);
       else window.open(p.profile_url, '_blank', 'noopener');
     }
     // Opening the chat for the next step counts as sending it (Undo reverts).

@@ -10,6 +10,7 @@ const SEL = {
   profilePage: /^\/in\/([^/]+)\/?$/,
   photo: 'img[src*="profile-displayphoto"]',
   showMore: /^(show more results|load more|show more)$/i,
+  chatLink: 'a[href*="/messaging/compose"], a[href*="/messaging/thread"]', // LinkedIn's own Message links
   messageButton: /^Message\b/i,                         // "Message" button on a profile's top card (aria-label "Message <Name>")       // button at the bottom of the Connections list          // LinkedIn profile photos (media.licdn.com/.../profile-displayphoto-...)
 };
 
@@ -99,8 +100,27 @@ function profileDetails(slug) {
     profile_url: `https://www.linkedin.com/in/${slug}/`, name,
     photo_url: photoIn(document.querySelector('main'), name),
     headline: h1 && name ? headlineFrom(h1.closest('section') || h1.parentElement?.parentElement, name) : null,
+    message_url: h1?.closest('section')?.querySelector(SEL.chatLink)?.href || null, // top card only, not sidebars
   };
 }
+
+// Profile links in the list, each with the chat link from its own card's Message button when it has one.
+function connectionLinks() {
+  const map = new Map();
+  const slugOf = h => h.match(/\/in\/([^/?#]+)/)?.[1];
+  for (const a of document.querySelectorAll(`main ${SEL.profileLink}`)) {
+    const url = a.href.split('?')[0];
+    if (map.get(url)) continue;
+    map.set(url, null);
+    for (let el = a, i = 0; i < 8 && el && el.tagName !== 'MAIN'; i++, el = el.parentElement) {
+      if (new Set([...el.querySelectorAll(SEL.profileLink)].map(x => slugOf(x.href))).size > 1) break; // left this person's card
+      const chat = el.querySelector(SEL.chatLink);
+      if (chat) { map.set(url, chat.href); break; }
+    }
+  }
+  return map;
+}
+const chatMap = m => Object.fromEntries([...m].filter(([, v]) => v));
 
 async function showPanel(slug) {
   panel?.remove();
@@ -151,13 +171,13 @@ async function syncConnections() {
   const fresh = [...document.querySelectorAll(SEL.profileLink)].map(a => a.href.split('?')[0]).filter(u => !seen.has(u));
   if (!fresh.length) return;
   fresh.forEach(u => seen.add(u));
-  const r = await api('POST', '/api/people/connected', { profile_urls: fresh });
+  const r = await api('POST', '/api/people/connected', { profile_urls: fresh, message_urls: chatMap(connectionLinks()) });
   if (r.ok && r.data.updated) toast(`Referral tracker: ${r.data.updated} tracked people are now connected`);
 }
 
 // ---- 4. Background sync tab opened by the dashboard ----------------------
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const connectionUrls = () => [...new Set([...document.querySelectorAll(`main ${SEL.profileLink}`)].map(a => a.href.split('?')[0]))];
+const connectionUrls = () => [...connectionLinks().keys()];
 if (SEL.connectionsPage.test(location.pathname)) {
   chrome.runtime.sendMessage({ type: 'amISyncTab' }, async isSync => {
     if (!isSync) return;
@@ -165,7 +185,7 @@ if (SEL.connectionsPage.test(location.pathname)) {
     for (let i = 0; i < 25 && connectionUrls().length < 3; i++) await sleep(1000);
     await sleep(2500); // let the rest of the first batch render
     // Load the ~100 most recent connections: enough, since every dashboard visit re-checks. Human-paced.
-    const seen = new Set(connectionUrls());
+    const seen = connectionLinks();
     for (let round = 0, stale = 0; round < 8 && stale < 2 && seen.size < 100; round++) {
       if (document.visibilityState === 'visible') break; // you switched to this tab: stop moving the page
       const before = seen.size;
@@ -173,12 +193,12 @@ if (SEL.connectionsPage.test(location.pathname)) {
       window.scrollTo(0, document.documentElement.scrollHeight);
       [...document.querySelectorAll('main button')].find(b => SEL.showMore.test(clean(b.innerText)))?.click();
       await sleep(2000 + Math.random() * 1000);
-      connectionUrls().forEach(u => seen.add(u));
+      for (const [u, m] of connectionLinks()) if (m || !seen.has(u)) seen.set(u, m);
       stale = seen.size === before ? stale + 1 : 0;
     }
-    const urls = [...seen];
+    const urls = [...seen.keys()];
     if (!urls.length) return chrome.runtime.sendMessage({ type: 'syncDone', result: { error: 'no connections found — are you logged in to LinkedIn?' } });
-    const r = await api('POST', '/api/people/connected', { profile_urls: urls });
+    const r = await api('POST', '/api/people/connected', { profile_urls: urls, message_urls: chatMap(seen) });
     chrome.runtime.sendMessage({ type: 'syncDone', result: r.ok ? { checked: urls.length, updated: r.data.updated } : { error: r.error } });
   });
 }

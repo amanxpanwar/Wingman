@@ -41,6 +41,10 @@ if (!db.prepare('PRAGMA table_info(people)').all().some(c => c.name === 'photo_u
 if (!db.prepare('PRAGMA table_info(people)').all().some(c => c.name === 'message_step')) {
   db.exec('ALTER TABLE people ADD COLUMN message_step INTEGER NOT NULL DEFAULT 0');
 }
+// LinkedIn's own chat link for this person, captured from a Message button; opens the chat directly.
+if (!db.prepare('PRAGMA table_info(people)').all().some(c => c.name === 'message_url')) {
+  db.exec('ALTER TABLE people ADD COLUMN message_url TEXT');
+}
 db.exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
 
 const DEFAULT_TEMPLATES = [
@@ -64,6 +68,11 @@ const RANK = { saved: 0, requested: 1, connected: 2 };
 // Only LinkedIn's image CDN, so the dashboard never loads images from arbitrary hosts.
 function photo(v) {
   try { const u = new URL(v); return u.protocol === 'https:' && /(^|\.)licdn\.com$/.test(u.hostname) ? u.href.slice(0, 2000) : null; }
+  catch { return null; }
+}
+// Only linkedin.com/messaging/... links, since the dashboard opens them.
+function msgUrl(v) {
+  try { const u = new URL(v); return u.protocol === 'https:' && u.hostname === 'www.linkedin.com' && u.pathname.startsWith('/messaging/') ? u.href.slice(0, 2000) : null; }
   catch { return null; }
 }
 const str = (v, max = 2000) => (v == null || v === '' ? null : String(v).trim().slice(0, max) || null);
@@ -98,14 +107,14 @@ function upsertPerson(p) {
   }
   const old = db.prepare('SELECT * FROM people WHERE profile_url = ?').get(profile_url);
   if (!old) {
-    const r = db.prepare('INSERT INTO people (profile_url, name, headline, company, application_id, status, photo_url) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(profile_url, str(p.name, 200), str(p.headline, 500), company, application_id, status, photo(p.photo_url));
+    const r = db.prepare('INSERT INTO people (profile_url, name, headline, company, application_id, status, photo_url, message_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(profile_url, str(p.name, 200), str(p.headline, 500), company, application_id, status, photo(p.photo_url), msgUrl(p.message_url));
     return db.prepare('SELECT * FROM people WHERE id = ?').get(r.lastInsertRowid);
   }
   db.prepare(`UPDATE people SET name = COALESCE(?, name), headline = COALESCE(?, headline),
       company = COALESCE(?, company), application_id = COALESCE(?, application_id),
-      photo_url = COALESCE(?, photo_url), status = ?, updated_at = datetime('now') WHERE id = ?`)
-    .run(str(p.name, 200), str(p.headline, 500), company, application_id, photo(p.photo_url),
+      photo_url = COALESCE(?, photo_url), message_url = COALESCE(?, message_url), status = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(str(p.name, 200), str(p.headline, 500), company, application_id, photo(p.photo_url), msgUrl(p.message_url),
       RANK[status] > RANK[old.status] ? status : old.status, old.id);
   return db.prepare('SELECT * FROM people WHERE id = ?').get(old.id);
 }
@@ -143,8 +152,8 @@ const routes = {
   'POST /api/people/refresh': (_, b) => {
     const url = normalizeProfileUrl(b.profile_url);
     if (!url) throw httpError(400, 'profile_url must be a linkedin.com/in/ link');
-    const r = db.prepare('UPDATE people SET name = COALESCE(?, name), headline = COALESCE(?, headline), photo_url = COALESCE(?, photo_url) WHERE profile_url = ?')
-      .run(str(b.name, 200), str(b.headline, 500), photo(b.photo_url), url);
+    const r = db.prepare('UPDATE people SET name = COALESCE(?, name), headline = COALESCE(?, headline), photo_url = COALESCE(?, photo_url), message_url = COALESCE(?, message_url) WHERE profile_url = ?')
+      .run(str(b.name, 200), str(b.headline, 500), photo(b.photo_url), msgUrl(b.message_url), url);
     return { updated: r.changes };
   },
   'GET /api/templates': () => getTemplates(),
@@ -159,6 +168,12 @@ const routes = {
     const stmt = db.prepare("UPDATE people SET status = 'connected', updated_at = datetime('now') WHERE profile_url = ? AND status != 'connected'");
     let updated = 0;
     for (const u of urls) updated += stmt.run(u).changes;
+    // Optional { profile_url: chat link } from connection cards' Message buttons.
+    const link = db.prepare('UPDATE people SET message_url = ? WHERE profile_url = ?');
+    for (const [u, m] of Object.entries(b.message_urls && typeof b.message_urls === 'object' ? b.message_urls : {})) {
+      const pu = normalizeProfileUrl(u), mu = msgUrl(m);
+      if (pu && mu) link.run(mu, pu);
+    }
     return { updated };
   },
   'POST /api/import': (_, b) => {
