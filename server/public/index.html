@@ -29,9 +29,9 @@
 
   .sync { font-size:12.5px; margin-top:6px !important; display:flex; align-items:center; gap:6px; }
   .sync::before { content:''; width:7px; height:7px; border-radius:50%; background:var(--con); }
-  .sync[hidden] { display:none; }
+  .sync[hidden], .btn[hidden] { display:none; }
+  .btn:disabled { opacity:.6; cursor:default; }
   .sync.err::before { background:#c0392b; } .sync.busy::before { background:var(--req); }
-  .link { border:none; background:none; padding:0; color:var(--accent-dark); cursor:pointer; text-decoration:underline; font-size:inherit; }
   .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:20px; }
   .stat { background:var(--card); border-radius:14px; padding:14px 16px; box-shadow:var(--shadow); }
   .stat b { display:block; font-size:24px; letter-spacing:-.02em; }
@@ -135,10 +135,11 @@
     <div>
       <h1>Referrals</h1>
       <p>Everyone you've reached out to, grouped by company.</p>
-      <p class="sync" id="sync" hidden role="status"><span id="syncText"></span> <button class="link" id="syncNow">Sync now</button></p>
+      <p class="sync" id="sync" hidden role="status"><span id="syncText"></span></p>
     </div>
     <div class="actions">
       <button class="btn primary" id="addApp">+ Job application</button>
+      <button class="btn" id="syncNow" hidden title="Check LinkedIn for accepted requests">⟳ Sync LinkedIn</button>
       <button class="btn" id="tplBtn">Messages</button>
       <button class="btn" id="importBtn">Import sheet</button>
       <a class="btn" href="/api/export.csv">Export CSV</a>
@@ -394,7 +395,7 @@ function messagePanel(p, nm) {
   const v = vars(p), done = p.message_step;
   return `<div class="move" role="group" aria-label="Messages for ${esc(nm)}">
     <div class="move-label">Messages · ${Math.min(done, templates.length)} of ${templates.length} sent <button type="button" class="icon" data-close-msg aria-label="Close" style="opacity:.8">✕</button></div>
-    ${p.status !== 'connected' ? `<div class="warn">Not marked connected yet. LinkedIn only lets you message people who accepted. Wingman re-checks your connections when you open this page, or click Sync now.</div>` : ''}
+    ${p.status !== 'connected' ? `<div class="warn">Not marked connected yet. LinkedIn only lets you message people who accepted. Wingman re-checks your connections when you open this page, or click Sync LinkedIn.</div>` : ''}
     <div class="steps">${templates.map((tpl, i) => {
       const state = i < done ? 'sent' : i === done ? 'next' : 'later';
       return `<div class="step ${state}">
@@ -475,11 +476,12 @@ $('#seg').onclick = e => {
   render();
 };
 // Messages from the extension's dashboard.js: connection check status.
-function setSync(text, cls) { $('#sync').hidden = false; $('#sync').className = 'sync ' + (cls || ''); $('#syncText').textContent = text; }
+function setSync(text, cls) { $('#sync').hidden = false; $('#syncNow').disabled = cls === 'busy'; $('#sync').className = 'sync ' + (cls || ''); $('#syncText').textContent = text; }
 const mins = t => { const m = Math.round((Date.now() - t) / 60e3); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : ago(new Date(t).toISOString().slice(0, 19).replace('T', ' ')); };
 window.addEventListener('message', e => {
   if (e.source !== window || e.data?.source !== 'wingman-ext') return;
   extReady = true;
+  $('#syncNow').hidden = false;
   const d = e.data;
   if (d.type === 'state' && (d.started || d.running)) setSync('Checking your LinkedIn connections…', 'busy');
   if (d.type === 'state' && d.error) setSync(`Couldn't check LinkedIn: ${d.error}`, 'err');
