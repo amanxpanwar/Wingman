@@ -29,6 +29,7 @@
 
   .sync { font-size:12.5px; margin-top:6px !important; display:flex; align-items:center; gap:6px; }
   .sync::before { content:''; width:7px; height:7px; border-radius:50%; background:var(--con); }
+  .sync[hidden] { display:none; }
   .sync.err::before { background:#c0392b; } .sync.busy::before { background:var(--req); }
   .link { border:none; background:none; padding:0; color:var(--accent-dark); cursor:pointer; text-decoration:underline; font-size:inherit; }
   .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:20px; }
@@ -46,7 +47,11 @@
 
   main { columns:400px; column-gap:18px; }
   .card { break-inside:avoid; background:var(--card); border-radius:16px; box-shadow:var(--shadow); margin-bottom:18px; overflow:hidden; }
-  .card-head { padding:16px 18px 10px; display:flex; justify-content:space-between; align-items:center; gap:10px; }
+  .card-head { padding:16px 18px 10px; display:flex; justify-content:space-between; align-items:center; gap:10px; cursor:pointer; user-select:none; }
+  .card.collapsed .card-head { padding-bottom:16px; }
+  .card-head .right-side { display:flex; align-items:center; gap:6px; }
+  .chev { opacity:.7 !important; transition:transform .15s; }
+  .card.collapsed .chev { transform:rotate(-90deg); }
   .card-head h2 { margin:0; font-size:17px; letter-spacing:-.01em; text-transform:capitalize; }
   .mini { display:flex; gap:4px; }
   .jobs { margin:0; padding:0 18px 8px; list-style:none; }
@@ -60,7 +65,7 @@
   .desc { white-space:pre-wrap; font-size:13px; max-height:260px; overflow:auto; background:var(--card); border-radius:8px; padding:10px; margin-top:6px; }
 
   .people { list-style:none; margin:0; padding:4px 8px 10px; }
-  .person { display:flex; align-items:center; gap:12px; padding:9px 10px; border-radius:12px; position:relative; }
+  .person { display:flex; align-items:center; gap:12px; padding:9px 10px; border-radius:12px; position:relative; cursor:pointer; }
   .row-actions { position:absolute; right:8px; top:50%; transform:translateY(-50%); display:flex; gap:2px; padding:3px;
     background:var(--hover); border-radius:10px; opacity:0; pointer-events:none; transition:opacity .12s; }
   .person:hover .row-actions, .person:focus-within .row-actions { opacity:1; pointer-events:auto; }
@@ -109,7 +114,7 @@
   .new-co .btn { padding:5px 12px; border-radius:999px; font-size:13px; }
   .nobody { color:var(--muted); font-size:13px; padding:4px 18px 16px; margin:0; }
 
-  .empty { text-align:center; color:var(--muted); padding:70px 20px; }
+  .empty { column-span:all; text-align:center; color:var(--muted); padding:70px 20px; }
   .empty b { display:block; color:var(--text); font-size:18px; margin-bottom:6px; }
 
   dialog { border:none; border-radius:18px; padding:24px; width:min(560px, 92vw); background:var(--card); color:var(--text); box-shadow:0 20px 60px rgba(60,30,10,.25); }
@@ -196,6 +201,13 @@
 </dialog>
 
 <script>
+const collapsed = new Set(JSON.parse(localStorage.getItem('collapsed') || '[]'));
+function toggleCard(k) {
+  collapsed.has(k) ? collapsed.delete(k) : collapsed.add(k);
+  localStorage.setItem('collapsed', JSON.stringify([...collapsed]));
+  render();
+}
+let extReady = false; // set once the extension's dashboard.js talks to us
 let apps = [], people = [], templates = [], status = '', moving = null, messaging = null;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -251,21 +263,24 @@ function render() {
   const q = $('#q').value.trim().toLowerCase();
   const groups = new Map();
   const group = c => {
-    if (!groups.has(key(c))) groups.set(key(c), { name: c || 'No company', apps: [], people: [], last: '' });
+    if (!groups.has(key(c))) groups.set(key(c), { name: c || 'No company', apps: [], people: [], added: '' });
     return groups.get(key(c));
   };
-  for (const a of apps) { const g = group(a.company); g.apps.push(a); if (a.created_at > g.last) g.last = a.created_at; }
-  for (const p of people) {
+  // Order by when things were added, never by updates, so syncing or "Mark sent" doesn't reshuffle the page.
+  const byAdded = (a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id;
+  const firstAdded = (g, t) => { if (!g.added || t < g.added) g.added = t; };
+  for (const a of apps) { const g = group(a.company); g.apps.push(a); firstAdded(g, a.created_at); }
+  for (const p of [...people].sort(byAdded)) {
     const company = p.company || apps.find(a => a.id === p.application_id)?.company;
     const g = group(company);
-    if (p.updated_at > g.last) g.last = p.updated_at;
+    if (!g.apps.length) firstAdded(g, p.created_at); // a company with no job yet dates from its first person
     if (status && p.status !== status) continue;
     if (q && ![nameOf(p), p.headline, company, p.profile_url].some(v => (v || '').toLowerCase().includes(q))) continue;
     g.people.push(p);
   }
   const list = [...groups.values()]
     .filter(g => g.people.length || (!q && !status && g.apps.length))
-    .sort((a, b) => b.last.localeCompare(a.last)); // most recent activity first
+    .sort((a, b) => b.added.localeCompare(a.added) || a.name.localeCompare(b.name)); // newest company first
 
   if (!list.length) {
     $('#grid').innerHTML = people.length || apps.length
@@ -275,13 +290,17 @@ function render() {
   }
   $('#grid').innerHTML = list.map(g => {
     const n = s => g.people.filter(p => p.status === s).length;
+    const open = q || !collapsed.has(key(g.name)); // searching always shows matches
     return `
-    <section class="card">
-      <div class="card-head">
+    <section class="card${open ? '' : ' collapsed'}">
+      <div class="card-head" data-card="${esc(key(g.name))}">
         <h2>${esc(g.name)}</h2>
-        <div class="mini">${['requested', 'connected', 'saved'].filter(n).map(s => `<span class="pill ${s}" title="${s}">${n(s)} ${s}</span>`).join('')}</div>
+        <div class="right-side">
+          <div class="mini">${['requested', 'connected', 'saved'].filter(n).map(s => `<span class="pill ${s}" title="${s}">${n(s)} ${s}</span>`).join('')}</div>
+          <button class="icon chev" data-card-toggle="${esc(key(g.name))}" aria-expanded="${!!open}" aria-label="${open ? 'Collapse' : 'Expand'} ${esc(g.name)}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        </div>
       </div>
-      ${g.apps.length ? `<ul class="jobs">${g.apps.map(a => `
+      ${!open ? '' : `${g.apps.length ? `<ul class="jobs">${g.apps.map(a => `
         <li class="job">
           ${a.job_url ? `<a href="${safeUrl(a.job_url)}" target="_blank" rel="noopener" title="${esc(a.job_url)}">${esc(a.title || a.job_url.replace(/^https?:\/\/(www\.)?/, ''))}</a>` : `<span class="none">${esc(a.title || 'No job link yet')}</span>`}
           <button class="icon" data-edit-app="${a.id}" aria-label="Edit application" title="Edit">✎</button>
@@ -292,7 +311,7 @@ function render() {
         const nm = nameOf(p), [bg, fg] = tone(nm);
         return `
         <li>
-          <div class="person">
+          <div class="person" data-person="${p.id}">
             <span class="avatar" style="background:${bg};color:${fg}" aria-hidden="true">${esc(initials(nm))}${p.photo_url ? `<img src="${safeUrl(p.photo_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}</span>
             <div class="who">
               <a href="${safeUrl(p.profile_url)}" target="_blank" rel="noopener">${esc(nm)}</a>
@@ -317,14 +336,23 @@ function render() {
           </div>` : ''}
           ${messaging === p.id ? messagePanel(p, nm) : ''}
         </li>`;
-      }).join('')}</ul>` : '<p class="nobody">No one here yet — find people at this company on LinkedIn.</p>'}
+      }).join('')}</ul>` : '<p class="nobody">No one here yet — find people at this company on LinkedIn.</p>'}`}
     </section>`;
   }).join('');
   $('.move .chip:not([aria-current])')?.focus();
 }
 
 $('#grid').addEventListener('click', async e => {
-  const t = e.target.closest('button'); if (!t) return;
+  const t = e.target.closest('button');
+  if (!t) {
+    // Anywhere on a person's row except their name link toggles the message panel (the ✉ button does the same by keyboard).
+    const head = e.target.closest('.card-head');
+    if (head) return toggleCard(head.dataset.card);
+    const row = e.target.closest('.person');
+    if (row && !e.target.closest('a')) { const id = Number(row.dataset.person); messaging = messaging === id ? null : id; moving = null; render(); }
+    return;
+  }
+  if (t.dataset.cardToggle) return toggleCard(t.dataset.cardToggle);
   if (t.dataset.delPerson && confirm('Remove this person?')) { await api('DELETE', `/api/people/${t.dataset.delPerson}`); load(); }
   if (t.dataset.delApp && confirm('Delete this application? People stay, unlinked.')) { await api('DELETE', `/api/applications/${t.dataset.delApp}`); load(); }
   if (t.dataset.editApp) openApp(apps.find(a => a.id == t.dataset.editApp));
@@ -336,7 +364,11 @@ $('#grid').addEventListener('click', async e => {
   if (t.dataset.copy !== undefined) {
     const p = people.find(x => x.id === messaging);
     await navigator.clipboard.writeText(fill(templates[t.dataset.copy], vars(p)));
-    if ('open' in t.dataset) window.open(p.profile_url, '_blank', 'noopener');
+    if ('open' in t.dataset) {
+      // With the extension, it opens the profile and clicks LinkedIn's Message button; without it, just the profile.
+      if (extReady) window.postMessage({ source: 'wingman-page', type: 'open-message', url: p.profile_url }, location.origin);
+      else window.open(p.profile_url, '_blank', 'noopener');
+    }
     t.textContent = 'Copied ✓'; setTimeout(() => render(), 1200);
   }
   if (t.dataset.setStep !== undefined) {
@@ -355,7 +387,7 @@ function messagePanel(p, nm) {
         <div class="step-head"><b>Step ${i + 1}</b><span>${state === 'sent' ? 'Sent ✓' : state === 'next' ? 'Send next' : 'After step ' + i}</span></div>
         <div class="step-text">${esc(fill(tpl, v))}</div>
         <div class="step-btns">
-          <button type="button" class="btn${state === 'next' ? ' primary' : ''}" data-copy="${i}" data-open>Copy &amp; open profile</button>
+          <button type="button" class="btn${state === 'next' ? ' primary' : ''}" data-copy="${i}" data-open>Copy &amp; open chat</button>
           <button type="button" class="btn" data-copy="${i}">Copy</button>
           ${state === 'next' ? `<button type="button" class="btn" data-set-step="${i + 1}">Mark sent</button>` : ''}
           ${state === 'sent' && i === done - 1 ? `<button type="button" class="btn" data-set-step="${i}">Undo</button>` : ''}
@@ -433,6 +465,7 @@ function setSync(text, cls) { $('#sync').hidden = false; $('#sync').className = 
 const mins = t => { const m = Math.round((Date.now() - t) / 60e3); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : ago(new Date(t).toISOString().slice(0, 19).replace('T', ' ')); };
 window.addEventListener('message', e => {
   if (e.source !== window || e.data?.source !== 'wingman-ext') return;
+  extReady = true;
   const d = e.data;
   if (d.type === 'state' && (d.started || d.running)) setSync('Checking your LinkedIn connections…', 'busy');
   if (d.type === 'state' && d.error) setSync(`Couldn't check LinkedIn: ${d.error}`, 'err');

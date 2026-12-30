@@ -8,7 +8,9 @@ const SEL = {
   headlineSkip: /^(•|·|\d+(st|nd|rd|th)\b|1st|2nd|3rd|Connect|Message|Follow|Pending|View|Mutual|Status is|Premium|He\/Him|She\/Her|They\/Them|Contact info|\d+ (followers|connections))/i,
   connectionsPage: /^\/mynetwork\/invite-connect\/connections\/?/,
   profilePage: /^\/in\/([^/]+)\/?$/,
-  photo: 'img[src*="profile-displayphoto"]',          // LinkedIn profile photos (media.licdn.com/.../profile-displayphoto-...)
+  photo: 'img[src*="profile-displayphoto"]',
+  showMore: /^(show more results|load more|show more)$/i,
+  messageButton: /^Message\b/i,                         // "Message" button on a profile's top card (aria-label "Message <Name>")       // button at the bottom of the Connections list          // LinkedIn profile photos (media.licdn.com/.../profile-displayphoto-...)
 };
 
 const api = (method, path, body, queue) =>
@@ -162,10 +164,36 @@ if (SEL.connectionsPage.test(location.pathname)) {
     // The list is sorted "Recently added", so the first screenful holds the new acceptances.
     for (let i = 0; i < 25 && connectionUrls().length < 3; i++) await sleep(1000);
     await sleep(2500); // let the rest of the first batch render
-    const urls = connectionUrls();
+    // Load the ~100 most recent connections: enough, since every dashboard visit re-checks. Human-paced.
+    const seen = new Set(connectionUrls());
+    for (let round = 0, stale = 0; round < 8 && stale < 2 && seen.size < 100; round++) {
+      if (document.visibilityState === 'visible') break; // you switched to this tab: stop moving the page
+      const before = seen.size;
+      [...document.querySelectorAll(`main ${SEL.profileLink}`)].at(-1)?.scrollIntoView({ block: 'end' });
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      [...document.querySelectorAll('main button')].find(b => SEL.showMore.test(clean(b.innerText)))?.click();
+      await sleep(2000 + Math.random() * 1000);
+      connectionUrls().forEach(u => seen.add(u));
+      stale = seen.size === before ? stale + 1 : 0;
+    }
+    const urls = [...seen];
     if (!urls.length) return chrome.runtime.sendMessage({ type: 'syncDone', result: { error: 'no connections found — are you logged in to LinkedIn?' } });
     const r = await api('POST', '/api/people/connected', { profile_urls: urls });
     chrome.runtime.sendMessage({ type: 'syncDone', result: r.ok ? { checked: urls.length, updated: r.data.updated } : { error: r.error } });
+  });
+}
+
+// ---- 5. Opened from the dashboard's "Copy & open chat": click Message ----
+if (SEL.profilePage.test(location.pathname)) {
+  chrome.runtime.sendMessage({ type: 'shouldOpenMessage' }, async yes => {
+    if (!yes) return;
+    for (let i = 0; i < 20; i++) {
+      const btn = [...document.querySelectorAll('main button, main a')]
+        .find(b => SEL.messageButton.test(b.getAttribute('aria-label') || '') || SEL.messageButton.test(clean(b.innerText)) && clean(b.innerText).length < 12);
+      if (btn) { btn.click(); return toast('Message copied — press Ctrl+V to paste'); }
+      await sleep(500);
+    }
+    toast('No Message button here — they may not have accepted yet. Text is still copied.', true);
   });
 }
 

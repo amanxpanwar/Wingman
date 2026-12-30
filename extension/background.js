@@ -45,12 +45,12 @@ const MIN_GAP = 10 * 60e3; // automatic checks at most every 10 minutes
 async function startSync(force) {
   const { lastSyncAt = 0 } = await chrome.storage.local.get('lastSyncAt');
   const { syncTabId = null } = await chrome.storage.session.get('syncTabId');
-  if (syncTabId && Date.now() - lastSyncAt < 2 * 60e3) return { running: true };
+  if (syncTabId && Date.now() - lastSyncAt < 3 * 60e3) return { running: true };
   if (!force && Date.now() - lastSyncAt < MIN_GAP) return { skipped: true };
   const tab = await chrome.tabs.create({ url: CONNECTIONS_URL, active: false });
   await chrome.storage.session.set({ syncTabId: tab.id });
   await chrome.storage.local.set({ lastSyncAt: Date.now() });
-  chrome.alarms.create('syncTimeout', { delayInMinutes: 1 });
+  chrome.alarms.create('syncTimeout', { delayInMinutes: 2 }); // loading + up to 8 scroll rounds
   return { started: true };
 }
 
@@ -82,6 +82,20 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     return true;
   }
   if (msg.type === 'syncDone') { finishSync(msg.result); return; }
+  // Dashboard "Copy & open chat": open the profile; content.js there asks once whether to click Message.
+  if (msg.type === 'openMessage') {
+    if (!/^https:\/\/www\.linkedin\.com\/in\/[^/?#]+\/?$/.test(msg.url || '')) return;
+    chrome.tabs.create({ url: msg.url, active: true }).then(tab => chrome.storage.session.set({ messageTabId: tab.id }));
+    return;
+  }
+  if (msg.type === 'shouldOpenMessage') {
+    chrome.storage.session.get('messageTabId').then(async ({ messageTabId }) => {
+      const yes = !!sender.tab && sender.tab.id === messageTabId;
+      if (yes) await chrome.storage.session.set({ messageTabId: null });
+      reply(yes);
+    });
+    return true;
+  }
   if (msg.type !== 'api') return;
   call(msg.method, msg.path, msg.body)
     .then(data => { flush(); reply({ ok: true, data }); })
