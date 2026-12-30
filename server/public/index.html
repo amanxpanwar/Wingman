@@ -270,7 +270,9 @@ function render() {
   const byAdded = (a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id;
   const firstAdded = (g, t) => { if (!g.added || t < g.added) g.added = t; };
   for (const a of apps) { const g = group(a.company); g.apps.push(a); firstAdded(g, a.created_at); }
-  for (const p of [...people].sort(byAdded)) {
+  // Connected people first (they can be messaged now), then everyone else; newest first within each.
+  const byStatusThenAdded = (a, b) => (b.status === 'connected') - (a.status === 'connected') || byAdded(a, b);
+  for (const p of [...people].sort(byStatusThenAdded)) {
     const company = p.company || apps.find(a => a.id === p.application_id)?.company;
     const g = group(company);
     if (!g.apps.length) firstAdded(g, p.created_at); // a company with no job yet dates from its first person
@@ -368,6 +370,11 @@ $('#grid').addEventListener('click', async e => {
       // With the extension, it opens the profile and clicks LinkedIn's Message button; without it, just the profile.
       if (extReady) window.postMessage({ source: 'wingman-page', type: 'open-message', url: p.profile_url }, location.origin);
       else window.open(p.profile_url, '_blank', 'noopener');
+    }
+    // Opening the chat for the next step counts as sending it (Undo reverts).
+    if ('open' in t.dataset && Number(t.dataset.copy) === p.message_step) {
+      await api('PATCH', `/api/people/${p.id}`, { message_step: p.message_step + 1 });
+      return load();
     }
     t.textContent = 'Copied ✓'; setTimeout(() => render(), 1200);
   }
